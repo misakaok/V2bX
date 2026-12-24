@@ -1,87 +1,65 @@
-# V2bX
-
-[![](https://img.shields.io/badge/TgChat-UnOfficialV2Board%E4%BA%A4%E6%B5%81%E7%BE%A4-green)](https://t.me/unofficialV2board)
-[![](https://img.shields.io/badge/TgChat-YuzukiProjects%E4%BA%A4%E6%B5%81%E7%BE%A4-blue)](https://t.me/YuzukiProjects)
+# V2bX (Xboard Dual-Core Fork)
 
 A V2board / Xboard node server based on dual cores (`sing-box` + `xray-core`), forked from V2bX.  
-一个基于 `sing-box` 与 `xray-core` 双内核的 Xboard 节点服务端，支持 VMess / VLESS / Trojan / Shadowsocks / TUIC / AnyTLS / Hysteria1 & 2 等协议（已移除独立 `hysteria2` 内核，统一由 `sing` 内核承载）。
+一个基于 `sing-box` 与 `xray-core` 双内核的 Xboard 节点服务端，支持 VMess / VLESS (REALITY / XHTTP) / Trojan / Shadowsocks (2022) / TUIC / AnyTLS / Hysteria1 & 2 等协议（已移除独立 `hysteria2` 内核，统一由 `sing` 内核承载）。
 
 ## 特点
 
-* 永久开源且免费。
-* 支持Vmess/Vless, Trojan， Shadowsocks, Hysteria1/2多种协议。
-* 支持Vless和XTLS等新特性。
+* 永久开源且免费，专注兼容 **Xboard**。
+* 双内核架构：
+  * **`xray`**（上游 `xtls/xray-core v1.260327.0` / `26.3.27`）：适合 VLESS + REALITY / XHTTP / VMess / Trojan / SS2022。
+  * **`sing`**（含 `sing-anytls v0.0.13`）：适合 AnyTLS / Hysteria2 / TUIC 以及现代 `sing-box` 分流。
 * 支持单实例对接多节点，无需重复启动。
-* 支持限制在线IP。
-* 支持限制Tcp连接数。
-* 支持节点端口级别、用户级别限速。
-* 配置简单明了。
-* 修改配置自动重启实例。
-* 支持多种内核，易扩展。
-* 支持条件编译，可仅编译需要的内核。
-
-## 功能介绍
-
-| 功能        | v2ray | trojan | shadowsocks | hysteria1/2 |
-|-----------|-------|--------|-------------|----------|
-| 自动申请tls证书 | √     | √      | √           | √        |
-| 自动续签tls证书 | √     | √      | √           | √        |
-| 在线人数统计    | √     | √      | √           | √        |
-| 审计规则      | √     | √      | √           | √         |
-| 自定义DNS    | √     | √      | √           | √        |
-| 在线IP数限制   | √     | √      | √           | √        |
-| 连接数限制     | √     | √      | √           | √         |
-| 跨节点IP数限制  |√      |√       |√            |√          |
-| 按照用户限速    | √     | √      | √           | √         |
-| 动态限速(未测试) | √     | √      | √           | √         |
-
-## TODO
-
-- [ ] 重新实现动态限速
-- [ ] 完善使用文档
+* 支持自动申请 / 自动续签 ACME TLS 证书。
+* 支持在线人数统计、审计规则、自定义 DNS、在线 IP 数限制、用户/节点限速（含 UDP）。
+* 修改 `config.json` 或 `sing_origin.json` 自动热重载（解析失败自动保留原配置）。
 
 ## 软件安装
 
-### 一键安装
+> 注意：一键安装脚本与 Docker 镜像均拉取自本仓库的 GitHub Releases / GHCR，首次部署前请先在本仓库发布一个 Release（如 `v0.4.0`）。
 
+### 一键安装（Linux amd64 / arm64）
+
+```bash
+wget -N https://raw.githubusercontent.com/misakaok/V2bX/dev_new/script/install.sh && bash install.sh
 ```
-wget -N https://raw.githubusercontent.com/wyx2685/V2bX-script/master/install.sh && bash install.sh
+
+指定版本安装：
+
+```bash
+wget -N https://raw.githubusercontent.com/misakaok/V2bX/dev_new/script/install.sh && bash install.sh v0.4.0
 ```
 
-### 手动安装
+### Docker Compose 部署
 
-[手动安装教程](https://v2bx.v-50.me/v2bx/v2bx-xia-zai-he-an-zhuang/install/manual)
+```yaml
+services:
+  v2bx:
+    image: ghcr.io/misakaok/v2bx:latest
+    container_name: v2bx
+    restart: always
+    network_mode: host
+    volumes:
+      - /etc/V2bX:/etc/V2bX
+```
 
-## 构建
-``` bash
+## 手动构建
+
+```bash
 # 通过 -tags 选项指定要编译的内核，可选 sing、xray
 go build -v -o build_assets/V2bX -tags "sing xray with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" -trimpath -ldflags "-X 'github.com/InazumaV/V2bX/cmd.version=$version' -s -w -buildid="
 ```
 
-## 配置文件及详细使用教程
+## 分流说明
 
-[详细使用教程](https://v2bx.v-50.me/)
-
-## 免责声明
-
-* 此项目用于本人自用，因此本人不能保证向后兼容性。
-* 由于本人能力有限，不能保证所有功能的可用性，如果出现问题请在Issues反馈。
-* 本人不对任何人使用本项目造成的任何后果承担责任。
-* 本人比较多变，因此本项目可能会随想法或思路的变动随性更改项目结构或大规模重构代码，若不能接受请勿使用。
-
-## 赞助
-
-[赞助链接](https://v-50.me/)
+* **`xray` 内核**：在 `/etc/V2bX/route.json` 与 `/etc/V2bX/custom_outbound.json` 中配置分流和出站。
+* **`sing` 内核（如 AnyTLS / Hysteria2 / TUIC）**：在 `/etc/V2bX/sing_origin.json` 中按 `sing-box` 1.13+ 语法配置 `outbounds` 与 `route`（支持保存后自动热重载，参考 `example/sing_origin.json`）。
 
 ## Thanks
 
 * [Project X](https://github.com/XTLS/)
-* [V2Fly](https://github.com/v2fly)
-* [VNet-V2ray](https://github.com/ProxyPanel/VNet-V2ray)
-* [Air-Universe](https://github.com/crossfw/Air-Universe)
-* [XrayR](https://github.com/XrayR/XrayR)
 * [sing-box](https://github.com/SagerNet/sing-box)
-
-## Stars 增长记录
-
-[![Stargazers over time](https://starchart.cc/wyx2685/V2bX.svg)](https://starchart.cc/wyx2685/V2bX)
+* [anytls](https://github.com/anytls/sing-anytls)
+* [wyx2685/V2bX](https://github.com/wyx2685/V2bX)
+* [InazumaV/V2bX](https://github.com/InazumaV/V2bX)
+* [XrayR](https://github.com/XrayR/XrayR)
