@@ -40,10 +40,8 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 	if len(rn.Include) != 0 {
-		file, _ := strings.CutPrefix(rn.Include, ":")
-		switch file {
-		case "http", "https":
-			rsp, err := http.Get(file)
+		if strings.HasPrefix(rn.Include, "http://") || strings.HasPrefix(rn.Include, "https://") {
+			rsp, err := http.Get(rn.Include)
 			if err != nil {
 				return err
 			}
@@ -52,7 +50,7 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 			if err != nil {
 				return fmt.Errorf("open include file error: %s", err)
 			}
-		default:
+		} else {
 			f, err := os.Open(rn.Include)
 			if err != nil {
 				return fmt.Errorf("open include file error: %s", err)
@@ -116,7 +114,6 @@ type Options struct {
 	RawOptions             json.RawMessage `json:"RawOptions"`
 	XrayOptions            *XrayOptions    `json:"XrayOptions"`
 	SingOptions            *SingOptions    `json:"SingOptions"`
-	Hysteria2ConfigPath    string          `json:"Hysteria2ConfigPath"`
 	CertConfig             *CertConfig     `json:"CertConfig"`
 }
 
@@ -133,9 +130,6 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 	case "sing":
 		o.SingOptions = NewSingOptions()
 		return json.Unmarshal(data, o.SingOptions)
-	case "hysteria2":
-		o.RawOptions = data
-		return nil
 	default:
 		o.Core = ""
 		o.RawOptions = data
