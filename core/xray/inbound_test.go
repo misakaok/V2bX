@@ -59,6 +59,48 @@ func TestBuildInbound_VLESSReality(t *testing.T) {
 	}
 }
 
+func TestBuildInbound_XboardTrojanRealityAndVlessDecryption(t *testing.T) {
+	privKey := base64.RawURLEncoding.EncodeToString(crypt.GenX25519Private([]byte("test-trojan-reality")))
+	opts := &conf.Options{
+		ListenIP:    "127.0.0.1",
+		SendIP:      "0.0.0.0",
+		XrayOptions: conf.NewXrayOptions(),
+	}
+	tlsTwo := panel.Reality
+	trojanInfo := &panel.NodeInfo{
+		Id:       2,
+		Type:     "trojan",
+		Security: panel.Reality,
+		Common:   &panel.CommonNode{ServerPort: 8443},
+		Trojan: &panel.TrojanNode{
+			CommonNode:      panel.CommonNode{ServerPort: 8443},
+			Tls:             &tlsTwo,
+			Network:         "tcp",
+			NetworkSettings: []byte("null"),
+			TlsSettings: panel.TlsSettings{
+				ServerName: "www.microsoft.com",
+				ServerPort: "443",
+				ShortId:    "1234abcd",
+				PrivateKey: privKey,
+			},
+		},
+	}
+	in, err := buildInbound(opts, trojanInfo, "test-trojan-reality")
+	if err != nil {
+		t.Fatalf("buildInbound Trojan+REALITY failed: %v", err)
+	}
+	if in == nil || in.Tag != "test-trojan-reality" {
+		t.Fatalf("unexpected inbound: %+v", in)
+	}
+
+	got, err := resolveVlessDecryption(&panel.VAllssNode{
+		Decryption: "mlkem768x25519plus.native.600s.customkey",
+	})
+	if err != nil || got != "mlkem768x25519plus.native.600s.customkey" {
+		t.Fatalf("resolveVlessDecryption failed: got=%q err=%v", got, err)
+	}
+}
+
 func TestXray_StartClose(t *testing.T) {
 	c, err := New(&conf.CoreConfig{
 		Type:       "xray",

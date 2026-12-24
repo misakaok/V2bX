@@ -1,6 +1,7 @@
 package sing
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
@@ -50,6 +51,11 @@ type HttpupgradeNetworkConfig struct {
 	Host string `json:"host"`
 }
 
+func hasJSONPayload(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
 func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (option.Inbound, error) {
 	if c.SingOptions == nil {
 		c.SingOptions = conf.NewSingOptions()
@@ -92,22 +98,29 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 		}
 	case panel.Reality:
 		tls.Enabled = true
-		v := info.VAllss
-		tls.ServerName = v.TlsSettings.ServerName
-		port, _ := strconv.Atoi(v.TlsSettings.ServerPort)
+		var tlsSettings panel.TlsSettings
+		var realityCfg panel.RealityConfig
+		if info.VAllss != nil {
+			tlsSettings = info.VAllss.TlsSettings
+			realityCfg = info.VAllss.RealityConfig
+		} else if info.Trojan != nil {
+			tlsSettings = info.Trojan.TlsSettings
+		}
+		tls.ServerName = tlsSettings.ServerName
+		port, _ := strconv.Atoi(tlsSettings.ServerPort)
 		var dest string
-		if v.TlsSettings.Dest != "" {
-			dest = v.TlsSettings.Dest
+		if tlsSettings.Dest != "" {
+			dest = tlsSettings.Dest
 		} else {
 			dest = tls.ServerName
 		}
 
-		mtd, _ := time.ParseDuration(v.RealityConfig.MaxTimeDiff)
+		mtd, _ := time.ParseDuration(realityCfg.MaxTimeDiff)
 		tls.Reality = &option.InboundRealityOptions{
 			Enabled:    true,
-			ShortID:    []string{v.TlsSettings.ShortId},
-			PrivateKey: v.TlsSettings.PrivateKey,
-			Xver:       uint8(v.TlsSettings.Xver),
+			ShortID:    []string{tlsSettings.ShortId},
+			PrivateKey: tlsSettings.PrivateKey,
+			Xver:       uint8(tlsSettings.Xver),
 			Handshake: option.InboundRealityHandshakeOptions{
 				ServerOptions: option.ServerOptions{
 					Server:     dest,
@@ -128,7 +141,7 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 		}
 		switch n.Network {
 		case "tcp":
-			if len(n.NetworkSettings) != 0 {
+			if hasJSONPayload(n.NetworkSettings) {
 				network := HttpNetworkConfig{}
 				err := json.Unmarshal(n.NetworkSettings, &network)
 				if err != nil {
@@ -161,7 +174,7 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 				ed      int
 				headers map[string]badoption.Listable[string]
 			)
-			if len(n.NetworkSettings) != 0 {
+			if hasJSONPayload(n.NetworkSettings) {
 				network := WsNetworkConfig{}
 				err := json.Unmarshal(n.NetworkSettings, &network)
 				if err != nil {
@@ -189,7 +202,7 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 			}
 		case "grpc":
 			network := GrpcNetworkConfig{}
-			if len(n.NetworkSettings) != 0 {
+			if hasJSONPayload(n.NetworkSettings) {
 				err := json.Unmarshal(n.NetworkSettings, &network)
 				if err != nil {
 					return option.Inbound{}, fmt.Errorf("decode NetworkSettings error: %s", err)
@@ -200,7 +213,7 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 			}
 		case "httpupgrade":
 			network := HttpupgradeNetworkConfig{}
-			if len(n.NetworkSettings) != 0 {
+			if hasJSONPayload(n.NetworkSettings) {
 				err := json.Unmarshal(n.NetworkSettings, &network)
 				if err != nil {
 					return option.Inbound{}, fmt.Errorf("decode NetworkSettings error: %s", err)
@@ -274,7 +287,7 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 				ed      int
 				headers map[string]badoption.Listable[string]
 			)
-			if len(n.NetworkSettings) != 0 {
+			if hasJSONPayload(n.NetworkSettings) {
 				network := WsNetworkConfig{}
 				err := json.Unmarshal(n.NetworkSettings, &network)
 				if err != nil {
@@ -302,7 +315,7 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 			}
 		case "grpc":
 			network := GrpcNetworkConfig{}
-			if len(n.NetworkSettings) != 0 {
+			if hasJSONPayload(n.NetworkSettings) {
 				err := json.Unmarshal(n.NetworkSettings, &network)
 				if err != nil {
 					return option.Inbound{}, fmt.Errorf("decode NetworkSettings error: %s", err)

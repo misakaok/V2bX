@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -17,6 +18,39 @@ import (
 	"github.com/xtls/xray-core/core"
 	coreConf "github.com/xtls/xray-core/infra/conf"
 )
+
+func hasJSONPayload(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func resolveVlessDecryption(v *panel.VAllssNode) (string, error) {
+	if v == nil {
+		return "none", nil
+	}
+	if d := strings.TrimSpace(v.Decryption); d != "" {
+		return d, nil
+	}
+	if v.Encryption != "" {
+		switch v.Encryption {
+		case "mlkem768x25519plus":
+			encSettings := v.EncryptionSettings
+			parts := []string{
+				"mlkem768x25519plus",
+				encSettings.Mode,
+				encSettings.Ticket,
+			}
+			if encSettings.ServerPadding != "" {
+				parts = append(parts, encSettings.ServerPadding)
+			}
+			parts = append(parts, encSettings.PrivateKey)
+			return strings.Join(parts, "."), nil
+		default:
+			return "", fmt.Errorf("vless decryption method %s is not support", v.Encryption)
+		}
+	}
+	return "none", nil
+}
 
 // BuildInbound build Inbound config for different protocol
 func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerConfig, error) {
@@ -123,36 +157,43 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 			}
 		}
 	case panel.Reality:
-		// Reality
+		// Reality (supports VLESS and Xboard Trojan+REALITY)
 		in.StreamSetting.Security = "reality"
-		v := nodeInfo.VAllss
-		dest := v.TlsSettings.Dest
-		if dest == "" {
-			dest = v.TlsSettings.ServerName
+		var tlsSettings panel.TlsSettings
+		var realityCfg panel.RealityConfig
+		if nodeInfo.VAllss != nil {
+			tlsSettings = nodeInfo.VAllss.TlsSettings
+			realityCfg = nodeInfo.VAllss.RealityConfig
+		} else if nodeInfo.Trojan != nil {
+			tlsSettings = nodeInfo.Trojan.TlsSettings
 		}
-		xver := v.TlsSettings.Xver
+		dest := tlsSettings.Dest
+		if dest == "" {
+			dest = tlsSettings.ServerName
+		}
+		xver := tlsSettings.Xver
 		if xver == 0 {
-			xver = v.RealityConfig.Xver
+			xver = realityCfg.Xver
 		}
 		d, err := json.Marshal(fmt.Sprintf(
 			"%s:%s",
 			dest,
-			v.TlsSettings.ServerPort))
+			tlsSettings.ServerPort))
 		if err != nil {
 			return nil, fmt.Errorf("marshal reality dest error: %s", err)
 		}
-		mtd, _ := time.ParseDuration(v.RealityConfig.MaxTimeDiff)
+		mtd, _ := time.ParseDuration(realityCfg.MaxTimeDiff)
 		in.StreamSetting.REALITYSettings = &coreConf.REALITYConfig{
 			Dest:         d,
 			Xver:         xver,
 			Show:         false,
-			ServerNames:  []string{v.TlsSettings.ServerName},
-			PrivateKey:   v.TlsSettings.PrivateKey,
-			MinClientVer: v.RealityConfig.MinClientVer,
-			MaxClientVer: v.RealityConfig.MaxClientVer,
+			ServerNames:  []string{tlsSettings.ServerName},
+			PrivateKey:   tlsSettings.PrivateKey,
+			MinClientVer: realityCfg.MinClientVer,
+			MaxClientVer: realityCfg.MaxClientVer,
 			MaxTimeDiff:  uint64(mtd.Microseconds()),
-			ShortIds:     []string{v.TlsSettings.ShortId},
-			Mldsa65Seed:  v.TlsSettings.Mldsa65Seed,
+			ShortIds:     []string{tlsSettings.ShortId},
+			Mldsa65Seed:  tlsSettings.Mldsa65Seed,
 		}
 	default:
 		break
@@ -166,6 +207,10 @@ func buildV2ray(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *coreCon
 	if nodeInfo.Type == "vless" {
 		//Set vless
 		inbound.Protocol = "vless"
+		decryption, err := resolveVlessDecryption(v)
+		if err != nil {
+			return err
+		}
 		if config.XrayOptions.EnableFallback {
 			// Set fallback
 			fallbackConfigs, err := buildVlessFallbacks(config.XrayOptions.FallBackConfigs)
@@ -173,7 +218,7 @@ func buildV2ray(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *coreCon
 				return err
 			}
 			s, err := json.Marshal(&coreConf.VLessInboundConfig{
-				Decryption: "none",
+				Decryption: decryption,
 				Fallbacks:  fallbackConfigs,
 			})
 			if err != nil {
@@ -181,26 +226,6 @@ func buildV2ray(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *coreCon
 			}
 			inbound.Settings = (*json.RawMessage)(&s)
 		} else {
-			var err error
-			decryption := "none"
-			if nodeInfo.VAllss.Encryption != "" {
-				switch nodeInfo.VAllss.Encryption {
-				case "mlkem768x25519plus":
-					encSettings := nodeInfo.VAllss.EncryptionSettings
-					parts := []string{
-						"mlkem768x25519plus",
-						encSettings.Mode,
-						encSettings.Ticket,
-					}
-					if encSettings.ServerPadding != "" {
-						parts = append(parts, encSettings.ServerPadding)
-					}
-					parts = append(parts, encSettings.PrivateKey)
-					decryption = strings.Join(parts, ".")
-				default:
-					return fmt.Errorf("vless decryption method %s is not support", nodeInfo.VAllss.Encryption)
-				}
-			}
 			s, err := json.Marshal(&coreConf.VLessInboundConfig{
 				Decryption: decryption,
 			})
@@ -224,7 +249,7 @@ func buildV2ray(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *coreCon
 		t = coreConf.TransportProtocol("tcp")
 	}
 	inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
-	if len(v.NetworkSettings) == 0 {
+	if !hasJSONPayload(v.NetworkSettings) {
 		return nil
 	}
 	switch v.Network {
@@ -285,7 +310,7 @@ func buildTrojan(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *coreCo
 	}
 	t := coreConf.TransportProtocol(network)
 	inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
-	if len(v.NetworkSettings) == 0 {
+	if !hasJSONPayload(v.NetworkSettings) {
 		return nil
 	}
 	switch network {

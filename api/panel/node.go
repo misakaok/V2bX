@@ -67,6 +67,7 @@ type VAllssNode struct {
 	NetworkSettingsBack json.RawMessage `json:"networkSettings"`
 	Encryption          string          `json:"encryption"`
 	EncryptionSettings  EncSettings     `json:"encryption_settings"`
+	Decryption          string          `json:"decryption"`
 	ServerName          string          `json:"server_name"`
 
 	// vless only
@@ -106,6 +107,8 @@ type ShadowsocksNode struct {
 
 type TrojanNode struct {
 	CommonNode
+	Tls             *int            `json:"tls"`
+	TlsSettings     TlsSettings     `json:"tls_settings"`
 	Network         string          `json:"network"`
 	NetworkSettings json.RawMessage `json:"networkSettings"`
 }
@@ -223,7 +226,11 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 		}
 		cm = &rsp.CommonNode
 		node.Trojan = rsp
-		node.Security = Tls
+		if rsp.Tls != nil {
+			node.Security = *rsp.Tls
+		} else {
+			node.Security = Tls
+		}
 	case "tuic":
 		rsp := &TuicNode{}
 		err = json.Unmarshal(r.Body(), rsp)

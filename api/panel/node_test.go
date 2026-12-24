@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -158,6 +159,115 @@ func TestClient_GetUserList_StreamingJSON(t *testing.T) {
 	users, err = c.GetUserList()
 	if err != nil || users != nil {
 		t.Fatalf("expected (nil, nil) on 304, got (%v, %v)", users, err)
+	}
+}
+
+func TestClient_XboardVlessDecryptionAndTrojanTLS(t *testing.T) {
+	// 1. Xboard VLESS payload with decryption & null networkSettings
+	vc, err := New(&conf.ApiConfig{
+		APIHost:  "https://panel.example.com",
+		Key:      "token",
+		NodeType: "vless",
+		NodeID:   2,
+		Timeout:  5,
+	})
+	if err != nil {
+		t.Fatalf("New vless client failed: %v", err)
+	}
+	vc.client.SetRetryCount(0)
+	vc.client.SetTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return makeResponse(http.StatusOK, `{
+			"protocol":"vless",
+			"server_port":443,
+			"network":"tcp",
+			"networkSettings":null,
+			"tls":2,
+			"flow":"xtls-rprx-vision",
+			"decryption":"mlkem768x25519plus.native.600s.privkey",
+			"tls_settings":{"server_name":"www.example.com","server_port":"443","private_key":"pk","short_id":"abcd"},
+			"base_config":{"push_interval":60,"pull_interval":60}
+		}`, map[string]string{"Content-Type": "application/json"}), nil
+	}))
+	vInfo, err := vc.GetNodeInfo()
+	if err != nil {
+		t.Fatalf("GetNodeInfo vless failed: %v", err)
+	}
+	if vInfo.VAllss.Decryption != "mlkem768x25519plus.native.600s.privkey" {
+		t.Fatalf("expected Xboard decryption parsed, got %q", vInfo.VAllss.Decryption)
+	}
+	if vInfo.Security != Reality {
+		t.Fatalf("expected Reality security (2), got %d", vInfo.Security)
+	}
+
+	// 2. Xboard Trojan with tls=2 (REALITY)
+	tc, err := New(&conf.ApiConfig{
+		APIHost:  "https://panel.example.com",
+		Key:      "token",
+		NodeType: "trojan",
+		NodeID:   3,
+		Timeout:  5,
+	})
+	if err != nil {
+		t.Fatalf("New trojan client failed: %v", err)
+	}
+	tc.client.SetRetryCount(0)
+	tc.client.SetTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return makeResponse(http.StatusOK, `{
+			"protocol":"trojan",
+			"server_port":443,
+			"network":"tcp",
+			"networkSettings":null,
+			"tls":2,
+			"tls_settings":{"server_name":"www.example.com","server_port":"443","private_key":"pk","short_id":"1234"},
+			"base_config":{"push_interval":60,"pull_interval":60}
+		}`, map[string]string{"Content-Type": "application/json"}), nil
+	}))
+	tInfo, err := tc.GetNodeInfo()
+	if err != nil {
+		t.Fatalf("GetNodeInfo trojan failed: %v", err)
+	}
+	if tInfo.Security != Reality || tInfo.Trojan.TlsSettings.ShortId != "1234" {
+		t.Fatalf("expected Trojan Reality with short_id=1234, got security=%d tls=%+v", tInfo.Security, tInfo.Trojan.TlsSettings)
+	}
+}
+
+func TestClient_ReportNodeStatus(t *testing.T) {
+	var received map[string]any
+	c, err := New(&conf.ApiConfig{
+		APIHost:  "https://panel.example.com",
+		Key:      "token",
+		NodeType: "vless",
+		NodeID:   1,
+		Timeout:  5,
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	c.client.SetRetryCount(0)
+	c.client.SetTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/api/v1/server/UniProxy/status" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(body, &received); err != nil {
+			t.Errorf("invalid json body: %v", err)
+		}
+		return makeResponse(http.StatusOK, `{"data":true,"code":0,"message":"success"}`, map[string]string{
+			"Content-Type": "application/json",
+		}), nil
+	}))
+
+	err = c.ReportNodeStatus(&NodeStatus{
+		CPU:  12.34,
+		Mem:  ResourceUsage{Total: 1024, Used: 512},
+		Swap: ResourceUsage{Total: 256, Used: 0},
+		Disk: ResourceUsage{Total: 4096, Used: 1024},
+	})
+	if err != nil {
+		t.Fatalf("ReportNodeStatus failed: %v", err)
+	}
+	if received["cpu"] != 12.34 {
+		t.Fatalf("expected cpu=12.34, got %+v", received)
 	}
 }
 

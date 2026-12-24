@@ -2,8 +2,10 @@ package node
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/InazumaV/V2bX/api/panel"
+	"github.com/InazumaV/V2bX/common/sysinfo"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -84,8 +86,47 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 		}
 	}
 
+	c.reportNodeStatus()
+
 	userTraffic = nil
 	return nil
+}
+
+func (c *Controller) reportNodeStatus() {
+	if c.statusUnsupported.Load() {
+		return
+	}
+	st, err := sysinfo.Collect()
+	if err != nil || st == nil {
+		return
+	}
+	err = c.apiClient.ReportNodeStatus(&panel.NodeStatus{
+		CPU: st.CPU,
+		Mem: panel.ResourceUsage{
+			Total: st.Mem.Total,
+			Used:  st.Mem.Used,
+		},
+		Swap: panel.ResourceUsage{
+			Total: st.Swap.Total,
+			Used:  st.Swap.Used,
+		},
+		Disk: panel.ResourceUsage{
+			Total: st.Disk.Total,
+			Used:  st.Disk.Used,
+		},
+	})
+	if err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "status 404") || strings.Contains(msg, "status 405") {
+			c.statusUnsupported.Store(true)
+			log.WithField("tag", c.tag).Debug("Panel does not support /UniProxy/status, disabling status reporting")
+			return
+		}
+		log.WithFields(log.Fields{
+			"tag": c.tag,
+			"err": err,
+		}).Debug("Report node status failed")
+	}
 }
 
 func userCompareKey(user panel.UserInfo) string {
