@@ -36,13 +36,15 @@ func buildSSUser(tag string, userInfo *panel.UserInfo, cypher string, serverKey 
 		switch cypher {
 		case "2022-blake3-aes-128-gcm":
 			keyLength = 16
-		case "2022-blake3-aes-256-gcm":
+		case "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
 			keyLength = 32
-		case "2022-blake3-chacha20-poly1305":
-			keyLength = 32
+		default:
+			keyLength = 16
 		}
+		raw := make([]byte, keyLength)
+		copy(raw, []byte(userInfo.Uuid))
 		ssAccount := &shadowsocks_2022.Account{
-			Key:   base64.StdEncoding.EncodeToString([]byte(userInfo.Uuid[:keyLength])),
+			Key: base64.StdEncoding.EncodeToString(raw),
 		}
 		return &protocol.User{
 			Level:   0,

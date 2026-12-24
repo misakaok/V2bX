@@ -59,6 +59,9 @@ func (c *Xray) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) e
 
 func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
 	trafficSlice := make([]panel.UserTraffic, 0)
+	x.trafficMinLock.RLock()
+	minTrafficBytes := x.nodeReportMinTrafficBytes[tag]
+	x.trafficMinLock.RUnlock()
 	x.users.mapLock.RLock()
 	defer x.users.mapLock.RUnlock()
 	if v, ok := x.dispatcher.Counter.Load(tag); ok {
@@ -68,7 +71,7 @@ func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 			traffic := value.(*counter.TrafficStorage)
 			up := traffic.UpCounter.Load()
 			down := traffic.DownCounter.Load()
-			if up+down > x.nodeReportMinTrafficBytes[tag] {
+			if up+down > minTrafficBytes {
 				if reset {
 					traffic.UpCounter.Store(0)
 					traffic.DownCounter.Store(0)

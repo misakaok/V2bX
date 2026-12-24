@@ -5,7 +5,7 @@ import (
 	"os"
 	"sync"
 
-	"encoding/json/v2"
+	"encoding/json"
 
 	"github.com/InazumaV/V2bX/conf"
 	vCore "github.com/InazumaV/V2bX/core"
@@ -36,6 +36,7 @@ type Xray struct {
 	ohm                       outbound.Manager
 	dispatcher                *dispatcher.DefaultDispatcher
 	users                     *UserMap
+	trafficMinLock            sync.RWMutex
 	nodeReportMinTrafficBytes map[string]int64
 }
 

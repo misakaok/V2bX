@@ -17,7 +17,9 @@ type DNSConfig struct {
 }
 
 func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
+	c.trafficMinLock.Lock()
 	c.nodeReportMinTrafficBytes[tag] = config.ReportMinTraffic * 1024
+	c.trafficMinLock.Unlock()
 	err := updateDNSConfig(info)
 	if err != nil {
 		return fmt.Errorf("build dns error: %s", err)
@@ -72,6 +74,12 @@ func (c *Xray) addOutbound(config *core.OutboundHandlerConfig) error {
 }
 
 func (c *Xray) DelNode(tag string) error {
+	c.trafficMinLock.Lock()
+	delete(c.nodeReportMinTrafficBytes, tag)
+	c.trafficMinLock.Unlock()
+	if c.dispatcher != nil {
+		c.dispatcher.Counter.Delete(tag)
+	}
 	err := c.removeInbound(tag)
 	if err != nil {
 		return fmt.Errorf("remove in error: %s", err)
