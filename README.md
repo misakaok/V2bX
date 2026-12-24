@@ -3,10 +3,8 @@
 [![](https://img.shields.io/badge/TgChat-UnOfficialV2Board%E4%BA%A4%E6%B5%81%E7%BE%A4-green)](https://t.me/unofficialV2board)
 [![](https://img.shields.io/badge/TgChat-YuzukiProjects%E4%BA%A4%E6%B5%81%E7%BE%A4-blue)](https://t.me/YuzukiProjects)
 
-A V2board node server based on multi core, modified from XrayR.  
-一个基于多种内核的V2board节点服务端，修改自XrayR，支持V2ay,Trojan,Shadowsocks协议。
-
-**注意： 本项目需要搭配[修改版V2board](https://github.com/wyx2685/v2board)**
+A V2board / Xboard node server based on dual cores (`sing-box` + `xray-core`), forked from V2bX.  
+一个基于 `sing-box` 与 `xray-core` 双内核的 Xboard 节点服务端，支持 VMess / VLESS / Trojan / Shadowsocks / TUIC / AnyTLS / Hysteria1 & 2 等协议（已移除独立 `hysteria2` 内核，统一由 `sing` 内核承载）。
 
 ## 特点
 
@@ -56,8 +54,8 @@ wget -N https://raw.githubusercontent.com/wyx2685/V2bX-script/master/install.sh 
 
 ## 构建
 ``` bash
-# 通过-tags选项指定要编译的内核， 可选 xray， sing, hysteria2
-GOEXPERIMENT=jsonv2 go build -v -o build_assets/V2bX -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" -trimpath -ldflags "-X 'github.com/InazumaV/V2bX/cmd.version=$version' -s -w -buildid="
+# 通过 -tags 选项指定要编译的内核，可选 sing、xray
+go build -v -o build_assets/V2bX -tags "sing xray with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" -trimpath -ldflags "-X 'github.com/InazumaV/V2bX/cmd.version=$version' -s -w -buildid="
 ```
 
 ## 配置文件及详细使用教程
