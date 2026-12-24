@@ -14,25 +14,39 @@ import (
 )
 
 var limitLock sync.RWMutex
-var limiter map[string]*Limiter
+var limiter = map[string]*Limiter{}
 
 func Init() {
+	limitLock.Lock()
 	limiter = map[string]*Limiter{}
+	limitLock.Unlock()
+}
+
+type onlineKey struct {
+	uid int
+	ip  string
 }
 
 type Limiter struct {
+	ruleMu        sync.RWMutex
 	DomainRules   []*regexp.Regexp
 	ProtocolRules []string
+
 	SpeedLimit    int
-	UserOnlineIP  *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
-	OldUserOnline *sync.Map      // Key: Ip, value: Uid
-	UUIDtoUID     map[string]int // Key: UUID, value: Uid
-	UserLimitInfo *sync.Map      // Key: TagUUID value: UserLimitInfo
-	SpeedLimiter  *sync.Map      // key: TagUUID, value: *ratelimit.Bucket
-	AliveList     map[int]int    // Key: Uid, value: alive_ip
+	UserOnlineIP  *sync.Map // Key: TagUUID, value: *sync.Map{Key: IP, value: UID}
+	UserLimitInfo *sync.Map // Key: TagUUID, value: *UserLimitInfo
+	SpeedLimiter  *sync.Map // Key: TagUUID, value: *ratelimit.Bucket
+
+	oldOnlineMu   sync.RWMutex
+	OldUserOnline *sync.Map // Key: onlineKey{uid, ip}, value: struct{}
+
+	mu        sync.RWMutex
+	UUIDtoUID map[string]int // Key: UUID, value: UID
+	AliveList map[int]int    // Key: UID, value: alive_ip
 }
 
 type UserLimitInfo struct {
+	mu                sync.Mutex
 	UID               int
 	SpeedLimit        int
 	DeviceLimit       int
@@ -42,26 +56,27 @@ type UserLimitInfo struct {
 }
 
 func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveList map[int]int) *Limiter {
+	aliveCopy := make(map[int]int, len(aliveList))
+	for k, v := range aliveList {
+		aliveCopy[k] = v
+	}
 	info := &Limiter{
 		SpeedLimit:    l.SpeedLimit,
 		UserOnlineIP:  new(sync.Map),
 		UserLimitInfo: new(sync.Map),
 		SpeedLimiter:  new(sync.Map),
-		AliveList:     aliveList,
+		AliveList:     aliveCopy,
 		OldUserOnline: new(sync.Map),
 	}
-	uuidmap := make(map[string]int)
+	uuidmap := make(map[string]int, len(users))
 	for i := range users {
 		uuidmap[users[i].Uuid] = users[i].Id
-		userLimit := &UserLimitInfo{}
-		userLimit.UID = users[i].Id
-		if users[i].SpeedLimit != 0 {
-			userLimit.SpeedLimit = users[i].SpeedLimit
+		userLimit := &UserLimitInfo{
+			UID:         users[i].Id,
+			SpeedLimit:  users[i].SpeedLimit,
+			DeviceLimit: users[i].DeviceLimit,
+			OverLimit:   false,
 		}
-		if users[i].DeviceLimit != 0 {
-			userLimit.DeviceLimit = users[i].DeviceLimit
-		}
-		userLimit.OverLimit = false
 		info.UserLimitInfo.Store(format.UserTag(tag, users[i].Uuid), userLimit)
 	}
 	info.UUIDtoUID = uuidmap
@@ -87,40 +102,71 @@ func DeleteLimiter(tag string) {
 	limitLock.Unlock()
 }
 
+func (l *Limiter) UpdateAliveList(alive map[int]int) {
+	aliveCopy := make(map[int]int, len(alive))
+	for k, v := range alive {
+		aliveCopy[k] = v
+	}
+	l.mu.Lock()
+	l.AliveList = aliveCopy
+	l.mu.Unlock()
+}
+
+func (l *Limiter) getAliveIP(uid int) int {
+	l.mu.RLock()
+	alive := l.AliveList[uid]
+	l.mu.RUnlock()
+	return alive
+}
+
+func (l *Limiter) consumeOldOnline(uid int, ip string) bool {
+	l.oldOnlineMu.RLock()
+	oldMap := l.OldUserOnline
+	l.oldOnlineMu.RUnlock()
+	if oldMap == nil {
+		return false
+	}
+	_, loaded := oldMap.LoadAndDelete(onlineKey{uid: uid, ip: ip})
+	return loaded
+}
+
 func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel.UserInfo) {
+	l.mu.Lock()
 	for i := range deleted {
-		l.UserLimitInfo.Delete(format.UserTag(tag, deleted[i].Uuid))
-		l.UserOnlineIP.Delete(format.UserTag(tag, deleted[i].Uuid))
-		l.SpeedLimiter.Delete(format.UserTag(tag, deleted[i].Uuid))
+		key := format.UserTag(tag, deleted[i].Uuid)
+		l.UserLimitInfo.Delete(key)
+		l.UserOnlineIP.Delete(key)
+		l.SpeedLimiter.Delete(key)
 		delete(l.UUIDtoUID, deleted[i].Uuid)
 		delete(l.AliveList, deleted[i].Id)
 	}
 	for i := range added {
+		key := format.UserTag(tag, added[i].Uuid)
 		userLimit := &UserLimitInfo{
-			UID: added[i].Id,
+			UID:         added[i].Id,
+			SpeedLimit:  added[i].SpeedLimit,
+			DeviceLimit: added[i].DeviceLimit,
+			OverLimit:   false,
 		}
-		if added[i].SpeedLimit != 0 {
-			userLimit.SpeedLimit = added[i].SpeedLimit
-			userLimit.ExpireTime = 0
-		}
-		if added[i].DeviceLimit != 0 {
-			userLimit.DeviceLimit = added[i].DeviceLimit
-		}
-		userLimit.OverLimit = false
-		l.UserLimitInfo.Store(format.UserTag(tag, added[i].Uuid), userLimit)
+		l.UserLimitInfo.Store(key, userLimit)
+		l.SpeedLimiter.Delete(key)
 		l.UUIDtoUID[added[i].Uuid] = added[i].Id
 	}
+	l.mu.Unlock()
 }
 
 func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire time.Time) error {
-	if v, ok := l.UserLimitInfo.Load(format.UserTag(tag, uuid)); ok {
+	key := format.UserTag(tag, uuid)
+	if v, ok := l.UserLimitInfo.Load(key); ok {
 		info := v.(*UserLimitInfo)
+		info.mu.Lock()
 		info.DynamicSpeedLimit = limit
 		info.ExpireTime = expire.Unix()
-	} else {
-		return errors.New("not found")
+		info.mu.Unlock()
+		l.SpeedLimiter.Delete(key)
+		return nil
 	}
-	return nil
+	return errors.New("not found")
 }
 
 func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool) (Bucket *ratelimit.Bucket, Reject bool) {
@@ -134,87 +180,75 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool
 	var uid int
 	if v, ok := l.UserLimitInfo.Load(taguuid); ok {
 		u := v.(*UserLimitInfo)
+		u.mu.Lock()
 		deviceLimit = u.DeviceLimit
 		uid = u.UID
 		if u.ExpireTime < time.Now().Unix() && u.ExpireTime != 0 {
-			if u.SpeedLimit != 0 {
-				userLimit = u.SpeedLimit
-				u.DynamicSpeedLimit = 0
-				u.ExpireTime = 0
-			} else {
-				l.UserLimitInfo.Delete(taguuid)
-			}
+			u.DynamicSpeedLimit = 0
+			u.ExpireTime = 0
+			userLimit = u.SpeedLimit
+			u.mu.Unlock()
+			l.SpeedLimiter.Delete(taguuid)
 		} else {
 			userLimit = determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)
+			u.mu.Unlock()
 		}
 	} else {
 		return nil, true
 	}
+
 	if noSSUDP {
 		// Store online user for device limit
+		aliveIp := l.getAliveIP(uid)
 		newipMap := new(sync.Map)
 		newipMap.Store(ip, uid)
-		aliveIp := l.AliveList[uid]
 		// If any device is online
 		if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); loaded {
 			oldipMap := v.(*sync.Map)
 			// If this is a new ip
 			if _, loaded := oldipMap.LoadOrStore(ip, uid); !loaded {
-				if v, loaded := l.OldUserOnline.Load(ip); loaded {
-					if v.(int) == uid {
-						l.OldUserOnline.Delete(ip)
-					}
-				} else if deviceLimit > 0 {
-					if deviceLimit <= aliveIp {
-						oldipMap.Delete(ip)
-						return nil, true
-					}
-				}
-			}
-		} else if v, ok := l.OldUserOnline.Load(ip); ok {
-			if v.(int) == uid {
-				l.OldUserOnline.Delete(ip)
-			}
-		} else {
-			if deviceLimit > 0 {
-				if deviceLimit <= aliveIp {
-					l.UserOnlineIP.Delete(taguuid)
+				if !l.consumeOldOnline(uid, ip) && deviceLimit > 0 && deviceLimit <= aliveIp {
+					oldipMap.Delete(ip)
 					return nil, true
 				}
 			}
+		} else if !l.consumeOldOnline(uid, ip) && deviceLimit > 0 && deviceLimit <= aliveIp {
+			l.UserOnlineIP.Delete(taguuid)
+			return nil, true
 		}
 	}
 
-	limit := int64(determineSpeedLimit(nodeLimit, userLimit)) * 1000000 / 8 // If you need the Speed limit
+	limit := int64(determineSpeedLimit(nodeLimit, userLimit)) * 1000000 / 8 // Byte/s
 	if limit > 0 {
-		Bucket = ratelimit.NewBucketWithQuantum(time.Second, limit, limit) // Byte/s
-		if v, ok := l.SpeedLimiter.LoadOrStore(taguuid, Bucket); ok {
+		if v, ok := l.SpeedLimiter.Load(taguuid); ok {
 			return v.(*ratelimit.Bucket), false
-		} else {
-			l.SpeedLimiter.Store(taguuid, Bucket)
-			return Bucket, false
 		}
-	} else {
-		return nil, false
+		bucket := ratelimit.NewBucketWithQuantum(time.Second, limit, limit)
+		v, _ := l.SpeedLimiter.LoadOrStore(taguuid, bucket)
+		return v.(*ratelimit.Bucket), false
 	}
+	return nil, false
 }
 
 func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 	var onlineUser []panel.OnlineUser
-	l.OldUserOnline = new(sync.Map)
+	newOldOnline := new(sync.Map)
 	l.UserOnlineIP.Range(func(key, value interface{}) bool {
 		taguuid := key.(string)
 		ipMap := value.(*sync.Map)
 		ipMap.Range(func(key, value interface{}) bool {
 			uid := value.(int)
 			ip := key.(string)
-			l.OldUserOnline.Store(ip, uid)
+			newOldOnline.Store(onlineKey{uid: uid, ip: ip}, struct{}{})
 			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip})
 			return true
 		})
 		l.UserOnlineIP.Delete(taguuid) // Reset online device
 		return true
 	})
+	l.oldOnlineMu.Lock()
+	l.OldUserOnline = newOldOnline
+	l.oldOnlineMu.Unlock()
 
 	return &onlineUser, nil
 }

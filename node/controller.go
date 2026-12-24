@@ -1,8 +1,8 @@
 package node
 
 import (
-	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/common/task"
@@ -16,8 +16,11 @@ type Controller struct {
 	server                    vCore.Core
 	apiClient                 *panel.Client
 	tag                       string
+	limiterLock               sync.RWMutex
 	limiter                   *limiter.Limiter
+	trafficLock               sync.Mutex
 	traffic                   map[string]int64
+	userLock                  sync.RWMutex
 	userList                  []panel.UserInfo
 	aliveMap                  map[int]int
 	info                      *panel.NodeInfo
@@ -27,6 +30,19 @@ type Controller struct {
 	dynamicSpeedLimitPeriodic *task.Task
 	onlineIpReportPeriodic    *task.Task
 	*conf.Options
+}
+
+func (c *Controller) getLimiter() *limiter.Limiter {
+	c.limiterLock.RLock()
+	l := c.limiter
+	c.limiterLock.RUnlock()
+	return l
+}
+
+func (c *Controller) setLimiter(l *limiter.Limiter) {
+	c.limiterLock.Lock()
+	c.limiter = l
+	c.limiterLock.Unlock()
 }
 
 // NewController return a Node controller with default parameters.
@@ -47,14 +63,18 @@ func (c *Controller) Start() error {
 	if err != nil {
 		return fmt.Errorf("get node info error: %s", err)
 	}
+	if node == nil {
+		return fmt.Errorf("get node info error: empty node info")
+	}
 	// Update user
-	c.userList, err = c.apiClient.GetUserList()
+	users, err := c.apiClient.GetUserList()
 	if err != nil {
 		return fmt.Errorf("get user list error: %s", err)
 	}
-	if len(c.userList) == 0 {
-		return errors.New("add users error: not have any user")
-	}
+	c.userLock.Lock()
+	c.userList = users
+	c.userLock.Unlock()
+
 	c.aliveMap, err = c.apiClient.GetUserAlive()
 	if err != nil {
 		return fmt.Errorf("failed to get user alive list: %s", err)
@@ -66,12 +86,12 @@ func (c *Controller) Start() error {
 	}
 
 	// add limiter
-	l := limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, c.aliveMap)
+	l := limiter.AddLimiter(c.tag, &c.LimitConfig, users, c.aliveMap)
 	// add rule limiter
 	if err = l.UpdateRule(&node.Rules); err != nil {
 		return fmt.Errorf("update rule error: %s", err)
 	}
-	c.limiter = l
+	c.setLimiter(l)
 	if node.Security == panel.Tls {
 		err = c.requestCert()
 		if err != nil {
@@ -83,15 +103,19 @@ func (c *Controller) Start() error {
 	if err != nil {
 		return fmt.Errorf("add new node error: %s", err)
 	}
-	added, err := c.server.AddUsers(&vCore.AddUsersParams{
-		Tag:      c.tag,
-		Users:    c.userList,
-		NodeInfo: node,
-	})
-	if err != nil {
-		return fmt.Errorf("add users error: %s", err)
+	if len(users) == 0 {
+		log.WithField("tag", c.tag).Warn("No users found for node, waiting for user updates")
+	} else {
+		added, err := c.server.AddUsers(&vCore.AddUsersParams{
+			Tag:      c.tag,
+			Users:    users,
+			NodeInfo: node,
+		})
+		if err != nil {
+			return fmt.Errorf("add users error: %s", err)
+		}
+		log.WithField("tag", c.tag).Infof("Added %d new users", added)
 	}
-	log.WithField("tag", c.tag).Infof("Added %d new users", added)
 	c.info = node
 	c.startTasks(node)
 	return nil

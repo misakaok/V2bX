@@ -11,22 +11,29 @@ import (
 )
 
 func (c *Controller) startTasks(node *panel.NodeInfo) {
+	pullInterval := node.PullInterval
+	if pullInterval <= 0 {
+		pullInterval = 60 * time.Second
+	}
+	pushInterval := node.PushInterval
+	if pushInterval <= 0 {
+		pushInterval = 60 * time.Second
+	}
 	// fetch node info task
 	c.nodeInfoMonitorPeriodic = &task.Task{
-		Interval: node.PullInterval,
+		Interval: pullInterval,
 		Execute:  c.nodeInfoMonitor,
 	}
-	// fetch user list task
+	// report user traffic task
 	c.userReportPeriodic = &task.Task{
-		Interval: node.PushInterval,
+		Interval: pushInterval,
 		Execute:  c.reportUserTrafficTask,
 	}
 	log.WithField("tag", c.tag).Info("Start monitor node status")
-	// delay to start nodeInfoMonitor
 	_ = c.nodeInfoMonitorPeriodic.Start(false)
 	log.WithField("tag", c.tag).Info("Start report node status")
 	_ = c.userReportPeriodic.Start(false)
-	if node.Security == panel.Tls {
+	if node.Security == panel.Tls && c.CertConfig != nil {
 		switch c.CertConfig.CertMode {
 		case "none", "", "file", "self":
 		default:
@@ -35,17 +42,21 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 				Execute:  c.renewCertTask,
 			}
 			log.WithField("tag", c.tag).Info("Start renew cert")
-			// delay to start renewCert
 			_ = c.renewCertPeriodic.Start(true)
 		}
 	}
-	if c.LimitConfig.EnableDynamicSpeedLimit {
+	if c.LimitConfig.EnableDynamicSpeedLimit &&
+		c.LimitConfig.DynamicSpeedLimitConfig != nil &&
+		c.LimitConfig.DynamicSpeedLimitConfig.Periodic > 0 {
+		c.trafficLock.Lock()
 		c.traffic = make(map[string]int64)
+		c.trafficLock.Unlock()
 		c.dynamicSpeedLimitPeriodic = &task.Task{
 			Interval: time.Duration(c.LimitConfig.DynamicSpeedLimitConfig.Periodic) * time.Second,
 			Execute:  c.SpeedChecker,
 		}
-		log.Printf("[%s: %d] Start dynamic speed limit", c.apiClient.NodeType, c.apiClient.NodeId)
+		log.WithField("tag", c.tag).Info("Start dynamic speed limit")
+		_ = c.dynamicSpeedLimitPeriodic.Start(false)
 	}
 }
 
@@ -80,36 +91,40 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	if newN != nil {
 		c.info = newN
 		// nodeInfo changed
+		c.userLock.Lock()
 		if newU != nil {
 			c.userList = newU
 		}
+		currentUsers := make([]panel.UserInfo, len(c.userList))
+		copy(currentUsers, c.userList)
+		c.userLock.Unlock()
+
+		c.trafficLock.Lock()
 		c.traffic = make(map[string]int64)
+		c.trafficLock.Unlock()
+
 		// Remove old node
-		log.WithField("tag", c.tag).Info("Node changed, reload")
-		err = c.server.DelNode(c.tag)
+		oldTag := c.tag
+		log.WithField("tag", oldTag).Info("Node changed, reload")
+		err = c.server.DelNode(oldTag)
 		if err != nil {
 			log.WithFields(log.Fields{
-				"tag": c.tag,
+				"tag": oldTag,
 				"err": err,
-			}).Panic("Delete node failed")
+			}).Error("Delete node failed")
 			return nil
 		}
 
-		// Update limiter
+		// Update tag and refresh limiter
 		if len(c.Options.Name) == 0 {
 			c.tag = c.buildNodeTag(newN)
-			// Remove Old limiter
-			limiter.DeleteLimiter(c.tag)
-			// Add new Limiter
-			l := limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, newA)
-			c.limiter = l
 		}
-		// update alive list
-		if newA != nil {
-			c.limiter.AliveList = newA
-		}
+		limiter.DeleteLimiter(oldTag)
+		l := limiter.AddLimiter(c.tag, &c.LimitConfig, currentUsers, newA)
+		c.setLimiter(l)
+
 		// Update rule
-		err = c.limiter.UpdateRule(&newN.Rules)
+		err = l.UpdateRule(&newN.Rules)
 		if err != nil {
 			log.WithFields(log.Fields{
 				"tag": c.tag,
@@ -135,49 +150,56 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
-			}).Panic("Add node failed")
+			}).Error("Add node failed")
 			return nil
 		}
-		_, err = c.server.AddUsers(&vCore.AddUsersParams{
-			Tag:      c.tag,
-			Users:    c.userList,
-			NodeInfo: newN,
-		})
-		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("Add users failed")
-			return nil
+		if len(currentUsers) > 0 {
+			_, err = c.server.AddUsers(&vCore.AddUsersParams{
+				Tag:      c.tag,
+				Users:    currentUsers,
+				NodeInfo: newN,
+			})
+			if err != nil {
+				log.WithFields(log.Fields{
+					"tag": c.tag,
+					"err": err,
+				}).Error("Add users failed")
+				return nil
+			}
 		}
 		// Check interval
 		if c.nodeInfoMonitorPeriodic.Interval != newN.PullInterval &&
-			newN.PullInterval != 0 {
+			newN.PullInterval > 0 {
 			c.nodeInfoMonitorPeriodic.Interval = newN.PullInterval
 			c.nodeInfoMonitorPeriodic.Close()
 			_ = c.nodeInfoMonitorPeriodic.Start(false)
 		}
 		if c.userReportPeriodic.Interval != newN.PushInterval &&
-			newN.PushInterval != 0 {
-			c.userReportPeriodic.Interval = newN.PullInterval
+			newN.PushInterval > 0 {
+			c.userReportPeriodic.Interval = newN.PushInterval
 			c.userReportPeriodic.Close()
 			_ = c.userReportPeriodic.Start(false)
 		}
-		log.WithField("tag", c.tag).Infof("Added %d new users", len(c.userList))
-		// exit
+		log.WithField("tag", c.tag).Infof("Reloaded node with %d users", len(currentUsers))
 		return nil
 	}
-	// update alive list
+	// update alive list safely
 	if newA != nil {
-		c.limiter.AliveList = newA
+		if l := c.getLimiter(); l != nil {
+			l.UpdateAliveList(newA)
+		}
 	}
-	// node no changed, check users
-	if len(newU) == 0 {
+	// node not changed, check users (nil means 304 Not Modified)
+	if newU == nil {
 		return nil
 	}
-	deleted, added := compareUserList(c.userList, newU)
+	c.userLock.RLock()
+	oldUsers := make([]panel.UserInfo, len(c.userList))
+	copy(oldUsers, c.userList)
+	c.userLock.RUnlock()
+
+	deleted, added := compareUserList(oldUsers, newU)
 	if len(deleted) > 0 {
-		// have deleted users
 		err = c.server.DelUsers(deleted, c.tag, c.info)
 		if err != nil {
 			log.WithFields(log.Fields{
@@ -188,7 +210,6 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		}
 	}
 	if len(added) > 0 {
-		// have added users
 		_, err = c.server.AddUsers(&vCore.AddUsersParams{
 			Tag:      c.tag,
 			NodeInfo: c.info,
@@ -203,23 +224,21 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		}
 	}
 	if len(added) > 0 || len(deleted) > 0 {
-		// update Limiter
-		c.limiter.UpdateUser(c.tag, added, deleted)
-		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("limiter users failed")
-			return nil
+		if l := c.getLimiter(); l != nil {
+			l.UpdateUser(c.tag, added, deleted)
 		}
-		// clear traffic record
 		if c.LimitConfig.EnableDynamicSpeedLimit {
+			c.trafficLock.Lock()
 			for i := range deleted {
 				delete(c.traffic, deleted[i].Uuid)
 			}
+			c.trafficLock.Unlock()
 		}
 	}
+	c.userLock.Lock()
 	c.userList = newU
+	c.userLock.Unlock()
+
 	if len(added)+len(deleted) != 0 {
 		log.WithField("tag", c.tag).
 			Infof("%d user deleted, %d user added", len(deleted), len(added))
@@ -228,12 +247,23 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 }
 
 func (c *Controller) SpeedChecker() error {
+	if c.LimitConfig.DynamicSpeedLimitConfig == nil {
+		return nil
+	}
+	l := c.getLimiter()
+	if l == nil {
+		return nil
+	}
+	c.trafficLock.Lock()
+	defer c.trafficLock.Unlock()
 	for u, t := range c.traffic {
 		if t >= c.LimitConfig.DynamicSpeedLimitConfig.Traffic {
-			err := c.limiter.UpdateDynamicSpeedLimit(c.tag, u,
+			err := l.UpdateDynamicSpeedLimit(c.tag, u,
 				c.LimitConfig.DynamicSpeedLimitConfig.SpeedLimit,
 				time.Now().Add(time.Duration(c.LimitConfig.DynamicSpeedLimitConfig.ExpireTime)*time.Minute))
-			log.WithField("err", err).Error("Update dynamic speed limit failed")
+			if err != nil {
+				log.WithField("err", err).Error("Update dynamic speed limit failed")
+			}
 			delete(c.traffic, u)
 		}
 	}

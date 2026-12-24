@@ -1,38 +1,174 @@
 package panel
 
 import (
-	"log"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/InazumaV/V2bX/conf"
 )
 
-var client *Client
+type roundTripFunc func(*http.Request) (*http.Response, error)
 
-func init() {
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func makeResponse(status int, body string, headers map[string]string) *http.Response {
+	h := make(http.Header)
+	for k, v := range headers {
+		h.Set(k, v)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     h,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestClient_GetNodeInfo_AnyTLSAndErrorHandling(t *testing.T) {
+	var mode atomic.Int32
 	c, err := New(&conf.ApiConfig{
-		APIHost:  "http://127.0.0.1",
+		APIHost:  "https://panel.example.com",
 		Key:      "token",
-		NodeType: "V2ray",
+		NodeType: "anytls",
 		NodeID:   1,
+		Timeout:  5,
 	})
 	if err != nil {
-		log.Panic(err)
+		t.Fatalf("New client failed: %v", err)
 	}
-	client = c
-}
-
-func TestClient_GetNodeInfo(t *testing.T) {
-	log.Println(client.GetNodeInfo())
-	log.Println(client.GetNodeInfo())
-}
-
-func TestClient_ReportUserTraffic(t *testing.T) {
-	log.Println(client.ReportUserTraffic([]UserTraffic{
-		{
-			UID:      10372,
-			Upload:   1000,
-			Download: 1000,
-		},
+	c.client.SetRetryCount(0)
+	c.client.SetTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch mode.Load() {
+		case 0:
+			// Simulate transient 500 error first; must NOT poison ETag/hash cache
+			return makeResponse(http.StatusInternalServerError, "internal error", nil), nil
+		case 1:
+			return makeResponse(http.StatusOK, `{
+				"host":"example.com",
+				"server_port":443,
+				"server_name":"example.com",
+				"padding_scheme":["stop=8"],
+				"routes":[
+					{"id":1,"match":null,"action":"block"},
+					{"id":2,"match":["regexp:^ads\\.","protocol:bittorrent"],"action":"block"},
+					{"id":3,"match":[],"action":"dns","action_value":"1.1.1.1"}
+				],
+				"base_config":{"push_interval":30,"pull_interval":"45"}
+			}`, map[string]string{
+				"Content-Type": "application/json",
+				"ETag":         `"v1"`,
+			}), nil
+		case 2:
+			if r.Header.Get("If-None-Match") != `"v1"` {
+				t.Errorf("expected If-None-Match \"v1\", got %q", r.Header.Get("If-None-Match"))
+			}
+			return makeResponse(http.StatusNotModified, "", nil), nil
+		default:
+			return makeResponse(http.StatusNotFound, "not found", nil), nil
+		}
 	}))
+
+	// 1. 500 error must return error and not cache hash
+	if _, err := c.GetNodeInfo(); err == nil {
+		t.Fatal("expected error on HTTP 500")
+	}
+
+	// 2. Valid AnyTLS response with tricky routes & string/int intervals
+	mode.Store(1)
+	info, err := c.GetNodeInfo()
+	if err != nil {
+		t.Fatalf("GetNodeInfo failed: %v", err)
+	}
+	if info == nil || info.AnyTls == nil {
+		t.Fatal("expected parsed AnyTLS NodeInfo")
+	}
+	if info.PushInterval != 30*time.Second || info.PullInterval != 45*time.Second {
+		t.Fatalf("unexpected intervals: push=%v pull=%v", info.PushInterval, info.PullInterval)
+	}
+	if len(info.Rules.Regexp) != 1 || len(info.Rules.Protocol) != 1 {
+		t.Fatalf("unexpected rules: %+v", info.Rules)
+	}
+
+	// 3. 304 Not Modified returns nil, nil
+	mode.Store(2)
+	info, err = c.GetNodeInfo()
+	if err != nil || info != nil {
+		t.Fatalf("expected (nil, nil) on 304, got (%v, %v)", info, err)
+	}
+}
+
+func TestClient_ReportNodeOnlineUsers_ReturnsError(t *testing.T) {
+	c, err := New(&conf.ApiConfig{
+		APIHost:  "https://panel.example.com",
+		Key:      "token",
+		NodeType: "anytls",
+		NodeID:   1,
+		Timeout:  5,
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	c.client.SetRetryCount(0)
+	c.client.SetTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return makeResponse(http.StatusBadGateway, "bad gateway", nil), nil
+	}))
+	data := map[int][]string{1: {"1.2.3.4"}}
+	if err := c.ReportNodeOnlineUsers(&data); err == nil {
+		t.Fatal("expected ReportNodeOnlineUsers to return error on 502")
+	}
+}
+
+func TestClient_GetUserList_StreamingJSON(t *testing.T) {
+	c, err := New(&conf.ApiConfig{
+		APIHost:  "https://panel.example.com",
+		Key:      "token",
+		NodeType: "anytls",
+		NodeID:   1,
+		Timeout:  5,
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	c.client.SetRetryCount(0)
+	c.client.SetTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("If-None-Match") == `"u1"` {
+			return makeResponse(http.StatusNotModified, "", nil), nil
+		}
+		return makeResponse(http.StatusOK,
+			`{"users":[{"id":1,"uuid":"uuid-1","speed_limit":10,"device_limit":2},{"id":2,"uuid":"uuid-2","speed_limit":0,"device_limit":1}]}`,
+			map[string]string{
+				"Content-Type": "application/json",
+				"ETag":         `"u1"`,
+			}), nil
+	}))
+
+	users, err := c.GetUserList()
+	if err != nil {
+		t.Fatalf("GetUserList failed: %v", err)
+	}
+	if len(users) != 2 || users[0].Uuid != "uuid-1" || users[0].DeviceLimit != 2 || users[1].Id != 2 {
+		t.Fatalf("unexpected users: %+v", users)
+	}
+	// 304 Not Modified on second pull
+	users, err = c.GetUserList()
+	if err != nil || users != nil {
+		t.Fatalf("expected (nil, nil) on 304, got (%v, %v)", users, err)
+	}
+}
+
+func TestIntervalToTime(t *testing.T) {
+	if got := intervalToTime(nil); got != 0 {
+		t.Fatalf("expected 0 for nil, got %v", got)
+	}
+	if got := intervalToTime("60"); got != 60*time.Second {
+		t.Fatalf("expected 60s, got %v", got)
+	}
+	if got := intervalToTime(float64(30)); got != 30*time.Second {
+		t.Fatalf("expected 30s, got %v", got)
+	}
 }

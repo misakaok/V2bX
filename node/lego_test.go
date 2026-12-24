@@ -1,41 +1,44 @@
 package node
 
 import (
-	"log"
 	"os"
 	"testing"
 
 	"github.com/InazumaV/V2bX/conf"
 )
 
-var l *Lego
-
-func init() {
-	var err error
-	l, err = NewLego(&conf.CertConfig{
+func newTestLego(t *testing.T) *Lego {
+	t.Helper()
+	if os.Getenv("RUN_LEGO_TEST") != "1" {
+		t.Skip("skipping live ACME lego integration test (set RUN_LEGO_TEST=1 to run)")
+	}
+	l, err := NewLego(&conf.CertConfig{
 		CertMode:   "dns",
 		Email:      "test@test.com",
 		CertDomain: "test.test.com",
 		Provider:   "cloudflare",
 		DNSEnv: map[string]string{
-			"CF_DNS_API_TOKEN": "123",
+			"CF_DNS_API_TOKEN": os.Getenv("CF_DNS_API_TOKEN"),
 		},
 		CertFile: "./cert/1.pem",
 		KeyFile:  "./cert/1.key",
 	})
 	if err != nil {
-		log.Println(err)
-		os.Exit(1)
+		t.Fatalf("NewLego failed: %v", err)
 	}
+	return l
 }
 
 func TestLego_CreateCertByDns(t *testing.T) {
-	err := l.CreateCert()
-	if err != nil {
+	l := newTestLego(t)
+	if err := l.CreateCert(); err != nil {
 		t.Error(err)
 	}
 }
 
 func TestLego_RenewCert(t *testing.T) {
-	log.Println(l.RenewCert())
+	l := newTestLego(t)
+	if err := l.RenewCert(); err != nil {
+		t.Error(err)
+	}
 }

@@ -1,12 +1,11 @@
 package panel
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
-	"encoding/json/jsontext"
-	"encoding/json/v2"
-
+	"github.com/sirupsen/logrus"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -38,6 +37,12 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 		SetHeader("X-Response-Format", "msgpack").
 		SetDoNotParseResponse(true).
 		Get(path)
+	if err != nil {
+		if r != nil && r.RawResponse != nil && r.RawResponse.Body != nil {
+			r.RawResponse.Body.Close()
+		}
+		return nil, c.checkResponse(r, path, err)
+	}
 	if r == nil || r.RawResponse == nil {
 		return nil, fmt.Errorf("received nil response or raw response")
 	}
@@ -47,7 +52,7 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 		return nil, nil
 	}
 
-	if err = c.checkResponse(r, path, err); err != nil {
+	if err = c.checkResponse(r, path, nil); err != nil {
 		return nil, err
 	}
 	userlist := &UserListBody{}
@@ -57,30 +62,26 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 			return nil, fmt.Errorf("decode user list error: %w", err)
 		}
 	} else {
-		dec := jsontext.NewDecoder(r.RawResponse.Body)
+		dec := json.NewDecoder(r.RawResponse.Body)
 		for {
-			tok, err := dec.ReadToken()
+			tok, err := dec.Token()
 			if err != nil {
 				return nil, fmt.Errorf("decode user list error: %w", err)
 			}
-			if tok.Kind() == '"' && tok.String() == "users" {
+			if key, ok := tok.(string); ok && key == "users" {
 				break
 			}
 		}
-		tok, err := dec.ReadToken()
+		tok, err := dec.Token()
 		if err != nil {
 			return nil, fmt.Errorf("decode user list error: %w", err)
 		}
-		if tok.Kind() != '[' {
+		if delim, ok := tok.(json.Delim); !ok || delim != '[' {
 			return nil, fmt.Errorf(`decode user list error: expected "users" array`)
 		}
-		for dec.PeekKind() != ']' {
-			val, err := dec.ReadValue()
-			if err != nil {
-				return nil, fmt.Errorf("decode user list error: read user object: %w", err)
-			}
+		for dec.More() {
 			var u UserInfo
-			if err := json.Unmarshal(val, &u); err != nil {
+			if err := dec.Decode(&u); err != nil {
 				return nil, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
 			}
 			userlist.Users = append(userlist.Users, u)
@@ -92,27 +93,34 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 
 // GetUserAlive will fetch the alive_ip count for users
 func (c *Client) GetUserAlive() (map[int]int, error) {
-	c.AliveMap = &AliveMap{}
+	aliveMap := &AliveMap{Alive: make(map[int]int)}
 	const path = "/api/v1/server/UniProxy/alivelist"
 	r, err := c.client.R().
 		ForceContentType("application/json").
 		Get(path)
-	if err != nil || r.StatusCode() >= 399 {
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
-	}
-	if r == nil || r.RawResponse == nil {
-		fmt.Printf("received nil response or raw response")
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+	if err != nil || r == nil || r.RawResponse == nil {
+		if err != nil {
+			logrus.Warnf("get user alive list failed: %v", err)
+		} else {
+			logrus.Warn("get user alive list failed: received nil response")
+		}
+		c.AliveMap = aliveMap
+		return aliveMap.Alive, nil
 	}
 	defer r.RawResponse.Body.Close()
-	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
-		fmt.Printf("unmarshal user alive list error: %s", err)
-		c.AliveMap.Alive = make(map[int]int)
+	if r.StatusCode() >= 399 {
+		c.AliveMap = aliveMap
+		return aliveMap.Alive, nil
 	}
-
-	return c.AliveMap.Alive, nil
+	if err := json.Unmarshal(r.Body(), aliveMap); err != nil {
+		logrus.Warnf("unmarshal user alive list error: %v", err)
+		aliveMap.Alive = make(map[int]int)
+	}
+	if aliveMap.Alive == nil {
+		aliveMap.Alive = make(map[int]int)
+	}
+	c.AliveMap = aliveMap
+	return aliveMap.Alive, nil
 }
 
 type UserTraffic struct {
@@ -145,11 +153,8 @@ func (c *Client) ReportNodeOnlineUsers(data *map[int][]string) error {
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)
-	err = c.checkResponse(r, path, err)
-
-	if err != nil {
-		return nil
+	if err = c.checkResponse(r, path, err); err != nil {
+		return err
 	}
-
 	return nil
 }

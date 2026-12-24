@@ -20,38 +20,67 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 			log.WithField("tag", c.tag).Infof("Report %d users traffic", len(userTraffic))
 			log.WithField("tag", c.tag).Debugf("User traffic: %+v", userTraffic)
 		}
+
+		if c.LimitConfig.EnableDynamicSpeedLimit {
+			c.userLock.RLock()
+			uidToUUID := make(map[int]string, len(c.userList))
+			for i := range c.userList {
+				uidToUUID[c.userList[i].Id] = c.userList[i].Uuid
+			}
+			c.userLock.RUnlock()
+
+			c.trafficLock.Lock()
+			if c.traffic == nil {
+				c.traffic = make(map[string]int64)
+			}
+			for _, traffic := range userTraffic {
+				if uuid, ok := uidToUUID[traffic.UID]; ok {
+					c.traffic[uuid] += traffic.Upload + traffic.Download
+				}
+			}
+			c.trafficLock.Unlock()
+		}
 	}
 
-	if onlineDevice, err := c.limiter.GetOnlineDevice(); err != nil {
+	l := c.getLimiter()
+	if l == nil {
+		return nil
+	}
+	if onlineDevice, err := l.GetOnlineDevice(); err != nil {
 		log.Print(err)
 	} else if len(*onlineDevice) > 0 {
-		// Only report user has traffic > 100kb to allow ping test
+		// Only report users whose traffic meets DeviceOnlineMinTraffic threshold (in KB)
 		var result []panel.OnlineUser
-		var nocountUID = make(map[int]struct{})
-		for _, traffic := range userTraffic {
-			total := traffic.Upload + traffic.Download
-			if total < int64(c.Options.DeviceOnlineMinTraffic*1000) {
-				nocountUID[traffic.UID] = struct{}{}
+		minTrafficBytes := c.Options.DeviceOnlineMinTraffic * 1000
+		if minTrafficBytes > 0 {
+			trafficByUID := make(map[int]int64, len(userTraffic))
+			for _, traffic := range userTraffic {
+				trafficByUID[traffic.UID] += traffic.Upload + traffic.Download
 			}
-		}
-		for _, online := range *onlineDevice {
-			if _, ok := nocountUID[online.UID]; !ok {
-				result = append(result, online)
+			for _, online := range *onlineDevice {
+				if trafficByUID[online.UID] >= minTrafficBytes {
+					result = append(result, online)
+				}
 			}
-		}
-		data := make(map[int][]string)
-		for _, onlineuser := range result {
-			// json structure: { UID1:["ip1","ip2"],UID2:["ip3","ip4"] }
-			data[onlineuser.UID] = append(data[onlineuser.UID], onlineuser.IP)
-		}
-		if err = c.apiClient.ReportNodeOnlineUsers(&data); err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Info("Report online users failed")
 		} else {
-			log.WithField("tag", c.tag).Infof("Total %d online users, %d Reported", len(*onlineDevice), len(result))
-			log.WithField("tag", c.tag).Debugf("Online users: %+v", data)
+			result = *onlineDevice
+		}
+
+		if len(result) > 0 {
+			data := make(map[int][]string)
+			for _, onlineuser := range result {
+				// json structure: { UID1:["ip1","ip2"],UID2:["ip3","ip4"] }
+				data[onlineuser.UID] = append(data[onlineuser.UID], onlineuser.IP)
+			}
+			if err = c.apiClient.ReportNodeOnlineUsers(&data); err != nil {
+				log.WithFields(log.Fields{
+					"tag": c.tag,
+					"err": err,
+				}).Info("Report online users failed")
+			} else {
+				log.WithField("tag", c.tag).Infof("Total %d online users, %d Reported", len(*onlineDevice), len(result))
+				log.WithField("tag", c.tag).Debugf("Online users: %+v", data)
+			}
 		}
 	}
 
@@ -59,15 +88,18 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 	return nil
 }
 
+func userCompareKey(user panel.UserInfo) string {
+	return strconv.Itoa(user.Id) + ":" + user.Uuid + ":" + strconv.Itoa(user.SpeedLimit) + ":" + strconv.Itoa(user.DeviceLimit)
+}
+
 func compareUserList(old, new []panel.UserInfo) (deleted, added []panel.UserInfo) {
-	oldMap := make(map[string]int)
+	oldMap := make(map[string]int, len(old))
 	for i, user := range old {
-		key := user.Uuid + strconv.Itoa(user.SpeedLimit)
-		oldMap[key] = i
+		oldMap[userCompareKey(user)] = i
 	}
 
 	for _, user := range new {
-		key := user.Uuid + strconv.Itoa(user.SpeedLimit)
+		key := userCompareKey(user)
 		if _, exists := oldMap[key]; !exists {
 			added = append(added, user)
 		} else {

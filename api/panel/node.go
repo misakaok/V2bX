@@ -3,13 +3,11 @@ package panel
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
-
-	"encoding/json"
 )
 
 // Security type
@@ -157,9 +155,22 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 		ForceContentType("application/json").
 		Get(path)
 
+	if err != nil {
+		return nil, c.checkResponse(r, path, err)
+	}
+	if r == nil {
+		return nil, fmt.Errorf("received nil response")
+	}
+	if r.RawResponse != nil && r.RawBody() != nil {
+		defer r.RawBody().Close()
+	}
 	if r.StatusCode() == 304 {
 		return nil, nil
 	}
+	if err = c.checkResponse(r, path, nil); err != nil {
+		return nil, err
+	}
+
 	hash := sha256.Sum256(r.Body())
 	newBodyHash := hex.EncodeToString(hash[:])
 	if c.responseBodyHash == newBodyHash {
@@ -167,19 +178,6 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	}
 	c.responseBodyHash = newBodyHash
 	c.nodeEtag = r.Header().Get("ETag")
-	if err = c.checkResponse(r, path, err); err != nil {
-		return nil, err
-	}
-
-	if r != nil {
-		defer func() {
-			if r.RawBody() != nil {
-				r.RawBody().Close()
-			}
-		}()
-	} else {
-		return nil, fmt.Errorf("received nil response")
-	}
 	node = &NodeInfo{
 		Id:   c.NodeId,
 		Type: c.NodeType,
@@ -264,19 +262,32 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 		node.Security = Tls
 	}
 
+	if cm == nil {
+		return nil, fmt.Errorf("unsupported node type: %s", c.NodeType)
+	}
+
 	// parse rules and dns
 	for i := range cm.Routes {
 		var matchs []string
-		if _, ok := cm.Routes[i].Match.(string); ok {
-			matchs = strings.Split(cm.Routes[i].Match.(string), ",")
-		} else if _, ok = cm.Routes[i].Match.([]string); ok {
-			matchs = cm.Routes[i].Match.([]string)
-		} else {
-			temp := cm.Routes[i].Match.([]interface{})
-			matchs = make([]string, len(temp))
-			for i := range temp {
-				matchs[i] = temp[i].(string)
+		switch m := cm.Routes[i].Match.(type) {
+		case string:
+			if m != "" {
+				matchs = strings.Split(m, ",")
 			}
+		case []string:
+			matchs = m
+		case []interface{}:
+			matchs = make([]string, 0, len(m))
+			for _, item := range m {
+				if s, ok := item.(string); ok && s != "" {
+					matchs = append(matchs, s)
+				}
+			}
+		default:
+			continue
+		}
+		if len(matchs) == 0 {
+			continue
 		}
 		switch cm.Routes[i].Action {
 		case "block":
@@ -297,16 +308,24 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 					"address": cm.Routes[i].ActionValue,
 					"domains": domains,
 				}
-			} else {
+			} else if len(matchs) > 1 {
 				dns := []byte(strings.Join(matchs[1:], ""))
 				node.RawDNS.DNSJson = dns
 			}
 		}
 	}
 
-	// set interval
-	node.PushInterval = intervalToTime(cm.BaseConfig.PushInterval)
-	node.PullInterval = intervalToTime(cm.BaseConfig.PullInterval)
+	// set interval with safe defaults
+	if cm.BaseConfig != nil {
+		node.PushInterval = intervalToTime(cm.BaseConfig.PushInterval)
+		node.PullInterval = intervalToTime(cm.BaseConfig.PullInterval)
+	}
+	if node.PushInterval <= 0 {
+		node.PushInterval = 60 * time.Second
+	}
+	if node.PullInterval <= 0 {
+		node.PullInterval = 60 * time.Second
+	}
 
 	node.Common = cm
 	// clear
@@ -317,15 +336,33 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 }
 
 func intervalToTime(i interface{}) time.Duration {
-	switch reflect.TypeOf(i).Kind() {
-	case reflect.Int:
-		return time.Duration(i.(int)) * time.Second
-	case reflect.String:
-		i, _ := strconv.Atoi(i.(string))
-		return time.Duration(i) * time.Second
-	case reflect.Float64:
-		return time.Duration(i.(float64)) * time.Second
+	if i == nil {
+		return 0
+	}
+	switch v := i.(type) {
+	case int:
+		return time.Duration(v) * time.Second
+	case int64:
+		return time.Duration(v) * time.Second
+	case uint64:
+		return time.Duration(v) * time.Second
+	case float64:
+		return time.Duration(v) * time.Second
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return time.Duration(n) * time.Second
+		}
+		if f, err := v.Float64(); err == nil {
+			return time.Duration(f) * time.Second
+		}
+		return 0
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0
+		}
+		return time.Duration(n) * time.Second
 	default:
-		return time.Duration(reflect.ValueOf(i).Int()) * time.Second
+		return 0
 	}
 }
