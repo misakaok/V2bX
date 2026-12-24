@@ -51,9 +51,12 @@ type HttpupgradeNetworkConfig struct {
 }
 
 func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (option.Inbound, error) {
+	if c.SingOptions == nil {
+		c.SingOptions = conf.NewSingOptions()
+	}
 	addr, err := netip.ParseAddr(c.ListenIP)
 	if err != nil {
-		return option.Inbound{}, fmt.Errorf("the listen ip not vail")
+		return option.Inbound{}, fmt.Errorf("the listen ip is not valid: %w", err)
 	}
 	listen := option.ListenOptions{
 		Listen:      (*badoption.Addr)(&addr),
@@ -141,7 +144,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 							return option.Inbound{}, fmt.Errorf("decode HttpRequest error: %s", err)
 						}
 						t.HTTPOptions.Host = request.Headers.Host
-						t.HTTPOptions.Path = request.Path[0]
+						if len(request.Path) > 0 {
+							t.HTTPOptions.Path = request.Path[0]
+						}
 						t.HTTPOptions.Method = request.Method
 					}
 				} else {
@@ -395,7 +400,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 }
 
 func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
+	b.trafficMinLock.Lock()
 	b.nodeReportMinTrafficBytes[tag] = config.ReportMinTraffic * 1024
+	b.trafficMinLock.Unlock()
 	c, err := getInboundOptions(tag, info, config)
 	if err != nil {
 		return err
@@ -417,6 +424,10 @@ func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 }
 
 func (b *Sing) DelNode(tag string) error {
+	b.trafficMinLock.Lock()
+	delete(b.nodeReportMinTrafficBytes, tag)
+	b.trafficMinLock.Unlock()
+	b.hookServer.counter.Delete(tag)
 	in := b.box.Inbound()
 	err := in.Remove(tag)
 	if err != nil {

@@ -31,6 +31,7 @@ type Sing struct {
 	router                    adapter.Router
 	logFactory                log.Factory
 	users                     *UserMap
+	trafficMinLock            sync.RWMutex
 	nodeReportMinTrafficBytes map[string]int64
 }
 
@@ -71,7 +72,7 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 			ServerPort: c.SingConfig.NtpConfig.ServerPort,
 		},
 	}
-	os.Setenv("SING_DNS_PATH", "")
+	os.Setenv("SING_DNS_PATH", c.SingConfig.OriginalPath)
 	b, err := box.New(box.Options{
 		Context: ctx,
 		Options: options,

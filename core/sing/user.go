@@ -18,6 +18,12 @@ import (
 	"github.com/sagernet/sing-box/protocol/vmess"
 )
 
+func deriveSS2022Password(uuid string, keyLen int) string {
+	raw := make([]byte, keyLen)
+	copy(raw, []byte(uuid))
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
 func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
 	in, found := b.box.Inbound().Get(p.Tag)
 	if !found {
@@ -51,12 +57,12 @@ func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
 	case "shadowsocks":
 		us := make([]option.ShadowsocksUser, len(p.Users))
 		for i := range p.Users {
-			var password = p.Users[i].Uuid
+			password := p.Users[i].Uuid
 			switch p.Shadowsocks.Cipher {
 			case "2022-blake3-aes-128-gcm":
-				password = base64.StdEncoding.EncodeToString([]byte(password[:16]))
-			case "2022-blake3-aes-256-gcm":
-				password = base64.StdEncoding.EncodeToString([]byte(password[:32]))
+				password = deriveSS2022Password(password, 16)
+			case "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
+				password = deriveSS2022Password(password, 32)
 			}
 			us[i] = option.ShadowsocksUser{
 				Name:     p.Users[i].Uuid,
@@ -137,6 +143,9 @@ func (b *Sing) GetUserTraffic(tag, uuid string, reset bool) (up int64, down int6
 func (b *Sing) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
 	trafficSlice := make([]panel.UserTraffic, 0)
 	hook := b.hookServer
+	b.trafficMinLock.RLock()
+	minTrafficBytes := b.nodeReportMinTrafficBytes[tag]
+	b.trafficMinLock.RUnlock()
 	b.users.mapLock.RLock()
 	defer b.users.mapLock.RUnlock()
 	if v, ok := hook.counter.Load(tag); ok {
@@ -146,7 +155,7 @@ func (b *Sing) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 			traffic := value.(*counter.TrafficStorage)
 			up := traffic.UpCounter.Load()
 			down := traffic.DownCounter.Load()
-			if up+down > b.nodeReportMinTrafficBytes[tag] {
+			if up+down > minTrafficBytes {
 				if reset {
 					traffic.UpCounter.Store(0)
 					traffic.DownCounter.Store(0)
@@ -207,6 +216,7 @@ func (b *Sing) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo
 			c := v.(*counter.TrafficCounter)
 			c.Delete(users[i].Uuid)
 		}
+		b.hookServer.CloseUserConns(tag, users[i].Uuid)
 		delete(b.users.uidMap, users[i].Uuid)
 		uuids[i] = users[i].Uuid
 	}
