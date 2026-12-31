@@ -128,23 +128,32 @@ install_V2bX() {
     mkdir -p /usr/local/V2bX/
     cd /usr/local/V2bX/ || exit 1
 
-    if [ $# == 0 ]; then
+    if [[ -z "$1" ]]; then
         last_version=$(curl -Ls "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        if [[ -z "$last_version" ]]; then
+            redirect_url=$(curl -Ls -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")
+            if [[ "$redirect_url" == */releases/tag/* ]]; then
+                last_version="${redirect_url##*/releases/tag/}"
+            fi
+        fi
         if [[ -z "$last_version" ]]; then
             echo -e "${red}检测 V2bX 最新版本失败，请确认 https://github.com/${REPO}/releases 已有正式 Release，或手动指定版本号安装${plain}"
             exit 1
         fi
         echo -e "检测到 V2bX 最新版本：${last_version}，开始安装"
-        wget --no-check-certificate -N --progress=bar -O /usr/local/V2bX/V2bX-linux.zip "https://github.com/${REPO}/releases/download/${last_version}/V2bX-linux-${arch}.zip"
+        wget --no-check-certificate --progress=bar -O /usr/local/V2bX/V2bX-linux.zip "https://github.com/${REPO}/releases/download/${last_version}/V2bX-linux-${arch}.zip"
         if [[ $? -ne 0 ]]; then
             echo -e "${red}下载 V2bX 失败，请确保你的服务器能够访问 GitHub${plain}"
             exit 1
         fi
     else
         last_version=$1
+        if [[ "$last_version" =~ ^[0-9] ]]; then
+            last_version="v${last_version}"
+        fi
         url="https://github.com/${REPO}/releases/download/${last_version}/V2bX-linux-${arch}.zip"
         echo -e "开始安装 V2bX ${last_version}"
-        wget --no-check-certificate -N --progress=bar -O /usr/local/V2bX/V2bX-linux.zip "${url}"
+        wget --no-check-certificate --progress=bar -O /usr/local/V2bX/V2bX-linux.zip "${url}"
         if [[ $? -ne 0 ]]; then
             echo -e "${red}下载 V2bX ${last_version} 失败，请确保此版本存在${plain}"
             exit 1
@@ -210,6 +219,12 @@ EOF
         echo -e "${green}V2bX ${last_version}${plain} 安装完成，已设置开机自启"
     fi
 
+    for cfg in dns.json route.json custom_outbound.json custom_inbound.json sing_origin.json; do
+        if [[ ! -f "/etc/V2bX/${cfg}" && -f "${cfg}" ]]; then
+            cp "${cfg}" /etc/V2bX/
+        fi
+    done
+
     if [[ ! -f /etc/V2bX/config.json ]]; then
         [[ -f config.json ]] && cp config.json /etc/V2bX/
         echo -e ""
@@ -231,12 +246,6 @@ EOF
         fi
         first_install=false
     fi
-
-    for cfg in dns.json route.json custom_outbound.json custom_inbound.json sing_origin.json; do
-        if [[ ! -f "/etc/V2bX/${cfg}" && -f "${cfg}" ]]; then
-            cp "${cfg}" /etc/V2bX/
-        fi
-    done
 
     curl -o /usr/bin/V2bX -Ls "${RAW_BASE}/V2bX.sh"
     chmod +x /usr/bin/V2bX
@@ -279,4 +288,4 @@ EOF
 
 echo -e "${green}开始安装 V2bX (${REPO})${plain}"
 install_base
-install_V2bX "$1"
+install_V2bX "$@"
